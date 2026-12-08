@@ -27,53 +27,156 @@ composer require billdog/billdogeng:1.2.1-beta.1
 ```php
 use BillDogEng\BillDogEng;
 
-$bd = new BillDogEng('bd_test_xxx', ['localEvaluation' => true]);
-
-// Analytics (batched + flushed automatically; flush()/shutdown() to drain)
-$bd->capture('user-123', 'order_completed', ['revenue' => 49.99], ['company' => 'acme']);
-$bd->identify('user-123', ['email' => 'a@b.com', 'plan' => 'pro']);
-$bd->groupIdentify('company', 'acme', ['seats' => 50]);
-$bd->alias('user-123', 'anon-abc');
-
-// Feature flags (local, deterministic murmurhash3 bucketing)
-$on      = $bd->isFeatureEnabled('new_checkout', 'user-123');
-$variant = $bd->getFeatureFlag('new_checkout', 'user-123', ['personProperties' => ['plan' => 'pro']]);
-$payload = $bd->getFeatureFlagPayload('new_checkout', 'user-123');
-$all     = $bd->getAllFlags('user-123');
-
-// Surveys (data API — no UI rendering)
-$surveys = $bd->surveys->list('user-123');
-$config  = $bd->surveys->fetch($surveyId, 'user-123');
-$start   = $bd->surveys->start($surveyId, ['customerId' => 'user-123', 'idempotencyKey' => 'idem-1']);
-$bd->surveys->recordPartial($surveyId, $start['respondent_id'], $answers);
-$bd->surveys->submit($surveyId, $answers, ['respondentId' => $start['respondent_id']]);
-$bd->surveys->abandon($surveyId, $start['respondent_id']);
-
-// Messaging dispatch (Bearer JWT auth, not X-BillDog-API-Key)
-$bd->messaging->dispatch([
-    'projectId'   => $projectId,
-    'channel'     => 'push',          // push | email | sms | in-app | live-activity
-    'content'     => ['title' => 'Hi', 'body' => 'There'],
-    'targeting'   => ['type' => 'all'],
-    'scheduling'  => ['deliveryType' => 'immediate'],
-    'accessToken' => $supabaseJwt,
+$client = new BillDogEng('bd_secret_test_xxx', [
+    'localEvaluation' => true, // evaluate feature flags in this process
+    'requestTimeout' => 2000,  // ms: a slow BillDog must not hold up your page
+    'maxRetries' => 0,
+    // Attach every event to its user
+    'beforeSend' => function (array $event) {
+        if ($event['event_name'] !== '$groupidentify') {
+            $event['properties'] += ['$user_id' => $event['user_id']];
+        }
+        return $event;
+    },
 ]);
 
-// LLM observability
-$bd->llm->captureTrace([
-    'traceId' => 't-1', 'spanId' => 's-1', 'model' => 'claude-opus-4-8',
-    'inputText' => '…', 'outputText' => '…',
-    'promptTokens' => 10, 'completionTokens' => 5, 'durationMs' => 123, 'costUsd' => 0.002,
-]);
+// PHP has no background sender: send what is queued when the request ends
+register_shutdown_function(function () use ($client) {
+    try {
+        $client->shutdown();
+    } catch (\Throwable $e) {
+        error_log('BillDog events not sent: ' . $e->getMessage());
+    }
+});
 
-// Always flush before the process exits.
-$bd->shutdown();
+try {
+    // Analytics: queued, then sent in batches
+    $properties = ['items_count' => 3];
+    $client->capture('user-123', 'order_shipped', $properties);
+
+    $groups = ['company' => 'acme']; // tied to a group
+    $client->capture('user-123', 'project_created', [], $groups);
+
+    $changes = ['set' => ['plan' => 'pro']];
+    $client->setPersonProperties('user-123', $changes);
+} catch (\Throwable $e) {
+    error_log('BillDog events not sent: ' . $e->getMessage());
+}
+
+// Feature flags: pass what the flag's conditions use, the same on every read
+$options = ['country' => 'US', 'personProperties' => ['plan' => 'pro']];
+try {
+    $on = $client->isFeatureEnabled('new_checkout', 'user-123', $options);
+    $variant = $client->getFeatureFlag('new_checkout', 'user-123', $options); // true, the variant key, false or null
+    $payload = $client->getFeatureFlagPayload('new_checkout', 'user-123', $options);
+} catch (\Throwable $e) {
+    $on = false; // BillDog could not be reached: treat the flag as off
+}
+```
+
+Before you rely on it:
+
+- **Keep the before-send hook.** On 1.2.1-beta.1 and earlier it is what attaches an
+  event to its user. Without it, events are stored with no customer.
+- **User ID:** pass the same ID your app passes to `logIn`. An ID BillDog has not
+  seen creates a customer, unless it is a UUID: log that user in from the app
+  first, or the event has no customer.
+- **User properties:** save them with `setPersonProperties()`. It waits for
+  its request but reports no error. When a value must be saved, call
+  `POST /v1/user-properties` and check the answer.
+- **`identify()` and `groupIdentify()` only record an event**; they save no
+  properties. `alias()` moves no purchases or entitlements.
+- **Consent:** if **Require consent (server-enforced)** is on in Project Settings →
+  Privacy (the default for EU projects), BillDog drops the events, user properties
+  and survey answers this SDK sends, and the call still succeeds. Only events with
+  purchase, subscription or entitlement in the name are kept. See
+  [the guide](https://billdog.io/docs/server-sdk), section 3.
+- **Flags that BillDog evaluates** (local evaluation off, or a condition on a
+  segment, cohort, survey answer, past event or group property): on 1.2.1-beta.1
+  and earlier they read as `true` instead of the variant key and have no variant
+  payload, and the country, platform and version options are not sent.
+
+## Surveys (data API)
+
+Survey, question and choice ids are UUIDs. `surveys->list()` returns the survey's;
+`surveys->fetch()` returns the others, in `pages[].questions[]`. Name the customer on
+every call, or the response stays anonymous. An idempotency key is optional; use a
+new one for each response, because BillDog drops the answers of a second response
+that reuses one.
+
+```php
+$surveys = $client->surveys->list('user-123'); // empty when none is due
+$survey  = $client->surveys->fetch('survey-uuid', 'user-123');
+
+$context = ['customerId' => 'user-123'];
+$start = $client->surveys->start('survey-uuid', $context);
+
+$answers = [['question_id' => 'question-uuid', 'answer_number' => 9]];
+$context['respondentId'] = $start['respondent_id'];
+$client->surveys->submit('survey-uuid', $answers, $context);
+
+// Only if the user closes the survey instead of submitting it:
+// $client->surveys->abandon('survey-uuid', $start['respondent_id']);
+```
+
+## Messaging dispatch
+
+Send a push, email, SMS or in-app message from a script that a person runs. The call
+does not use the API key: it takes the dashboard session JWT of a project owner,
+admin or developer, and that token expires. For automatic messages, build a journey
+in the dashboard.
+
+- **There is no sandbox for this call.** It messages the project's real subscribers,
+  also from a `bd_secret_test_` client. Try it on yourself first: in Messaging →
+  Subscribers, click the send icon on your row and copy the value under
+  **Subscriber IDs**.
+- **Turn retries off.** By default the SDK gives up after 10 seconds and repeats the
+  call up to three times, and each repeat is a new send. Use a separate client with
+  `'maxRetries' => 0` and a long timeout.
+- **After a timeout, a network error or a 5xx, do not send it again.** Some people
+  may already have the message. Check Messaging → Messages first.
+- **Always set the targeting.** Without it the message goes to everyone.
+
+```php
+$sender = new BillDogEng('bd_secret_live_xxx', ['maxRetries' => 0, 'requestTimeout' => 160000]);
+try {
+    $sender->messaging->dispatch([
+        'projectId'   => 'project-uuid',
+        'channel'     => 'push', // push | email | sms | in-app | live-activity
+        'content'     => ['title' => 'Hi', 'body' => 'There'],
+        'targeting'   => ['type' => 'individual', 'subscriberIds' => ['your-own-subscriber-uuid']],
+        'scheduling'  => ['deliveryType' => 'immediate'],
+        'accessToken' => getenv('BILLDOG_ACCESS_TOKEN'), // dashboard session JWT
+    ]);
+} catch (\Throwable $e) {
+    // It may have been delivered. Check Messaging → Messages; do not send it again.
+    error_log('Dispatch result unknown: ' . $e->getMessage());
+}
+```
+
+## LLM observability
+
+Record a trace after you have answered your user: the call waits for an answer,
+retries and can fail. BillDog stores the input and output text in full, so remove
+personal data first. Neither may be empty, and the whole trace must stay under 64 KB.
+
+```php
+// Run this in a queue worker
+try {
+    $client->captureTrace([
+        'traceId' => 't-1', 'spanId' => 's-1', 'model' => 'claude-opus-4-8',
+        'inputText' => 'prompt', 'outputText' => 'completion',
+        'promptTokens' => 10, 'completionTokens' => 5, 'durationMs' => 123, 'costUsd' => 0.002,
+    ]);
+} catch (\Throwable $e) {
+    error_log('LLM trace not saved: ' . $e->getMessage());
+}
 ```
 
 ## Configuration
 
 ```php
-new BillDogEng('bd_test_xxx', [
+new BillDogEng('bd_secret_test_xxx', [
     'host'            => 'https://api.billdog.io/v1', // base URL
     'flushAt'         => 20,      // batch size that triggers a flush
     'flushInterval'   => 10000,   // ms; opportunistic time-based flush on enqueue
@@ -81,18 +184,21 @@ new BillDogEng('bd_test_xxx', [
     'gzip'            => true,     // gzip large request bodies
     'localEvaluation' => false,    // enable local (server-side) flag evaluation
     'requestTimeout'  => 10000,    // ms
-    'maxRetries'      => 3,        // 5xx / network retries with exponential backoff
-    'enableLogging'   => false,
+    'maxRetries'      => 3,        // retries for 408 / 429 / 5xx / network errors, with exponential backoff
+    'enableLogging'   => false,    // command line only: under PHP-FPM or Apache it is a fatal error
 ]);
 ```
 
-Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_test_*` sandbox / `bd_live_*` live),
-except **messaging dispatch** (Bearer JWT) and **LLM trace** (`X-BillDog-API-Key`).
+Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_secret_test_…` sandbox / `bd_secret_live_…` production),
+except **messaging dispatch** (Bearer JWT).
 
-> **Background flushing:** PHP has no background thread, so unlike the Node SDK the
-> flush timer is approximated — a time-based flush is evaluated opportunistically on
-> each `capture`/`identify`. For long-running workers, call `flush()` periodically and
-> always `shutdown()` before exit.
+> **Sending inside your request:** PHP has no background thread. `capture()` and
+> `identify()` send the queue themselves once 20 events are waiting or 10 seconds have
+> passed, so they can wait and throw `BillDogEngException`. With the default timeout
+> and retries that wait is up to about 47 seconds while BillDog can't be reached. In a
+> web request keep the short `requestTimeout`, `'maxRetries' => 0` and the `try`/`catch`
+> from the quickstart. In a long-running worker, call `flush()` periodically and
+> `shutdown()` before exit.
 
 > **Exhausted allowance (`quota_limited`):** ingest answers a drained meter with HTTP
 > **200** and a top-level `quota_limited` array — never an error status — so your app is
@@ -107,16 +213,17 @@ except **messaging dispatch** (Bearer JWT) and **LLM trace** (`X-BillDog-API-Key
 ## Local feature-flag evaluation
 
 In `localEvaluation` mode the SDK fetches flag **definitions** from
-`POST /feature-flag-definitions` (cached ~5 min), then evaluates each flag in-process
+`POST /feature-flag-definitions`, then evaluates each flag in-process
 using the cross-platform `murmurhash3` algorithm shared with the web / iOS / Android
 SDKs, so `murmurhash3("flag:{key}:{distinctId}") % 100` buckets a user identically everywhere.
+Definitions are cached on the client object: for 5 minutes in a worker, for one request under PHP-FPM.
 
 A flag's **release conditions** (`targeting_rule`) are resolved by `BillDogEng\Targeting`, a
 byte-for-byte port of the backend audience engine: AND/OR, date windows, rule status, the full
 operator set, and **group membership** all resolve locally, with no server round-trip.
 
 ```php
-$bd->getFeatureFlag('new_checkout', 'user-123', [
+$client->getFeatureFlag('new_checkout', 'user-123', [
     'groups'             => ['organisation' => 'acme'],  // `group` conditions — evaluated locally
     'personProperties'   => ['plan' => 'pro'],           // `attribute` / `entitlement` / `subscription_status`
     'country'            => 'US',
@@ -146,14 +253,22 @@ never from a sibling SDK.
 
 ## BillDog Auth
 
-Session-token verification is **not available in this SDK yet**.
-[`billdogeng-node`](https://www.npmjs.com/package/billdogeng-node) is the only
-server SDK that can verify a BillDog Auth token offline today.
+Session-token verification is **not available in this SDK**. The Node, Python
+and Go server SDKs verify a BillDog Auth token locally.
 
-Until it lands here, either verify in a Node service, or call the
-`auth-introspect` endpoint over HTTP — that costs a network round-trip per
-check, and in exchange tells you whether the session is live *right now* rather
-than only that the token was valid when it was issued.
+Either verify in a service that uses one of those, or call the `auth-introspect`
+endpoint over HTTP with your secret key
+([example](https://billdog.io/docs/server-sdk), section 8). It tells you whether the session is live
+*right now* and returns the user's full entitlement list.
+
+- BillDog accepts 3 calls in 10 seconds for each token, then answers 429. Keep each
+  answer for 10 seconds, keyed by the token, and let parallel requests share one call.
+- A 429, a 5xx or no connection means "could not check": answer 503, not 401.
+- Require `claims.sts` to be `"active"` as well as `active: true`: a user who must
+  still set up two-factor has a live session with `sts: "pending"`, and is not
+  signed in.
+- Use your `bd_secret_live_` key for production users. A key from the other
+  environment answers `active: false`.
 
 ## Documentation and resources
 
