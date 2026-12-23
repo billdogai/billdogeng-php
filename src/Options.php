@@ -18,8 +18,8 @@ final class Options
      * @param bool                      $gzip            Gzip large request bodies.
      * @param bool                      $localEvaluation Enable local (server-side) flag evaluation.
      * @param int                       $requestTimeout  Per-request timeout in milliseconds.
-     * @param int                       $maxRetries      Retry attempts for 5xx / network errors.
-     * @param bool                      $enableLogging   Emit verbose diagnostics to STDERR.
+     * @param int                       $maxRetries      Retry attempts for 408 / 429 / 5xx / network errors.
+     * @param bool                      $enableLogging   Emit verbose diagnostics with `error_log()`.
      * @param string                    $personProfiles  Person-profile processing mode —
      *   PostHog `$process_person_profile` parity. One of:
      *     - `'identified_only'` (DEFAULT) — anonymous until you call {@see BillDogEng::identify},

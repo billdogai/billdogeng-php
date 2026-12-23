@@ -159,6 +159,11 @@ final class Surveys
                 $body[$snake] = $context[$camel];
             }
         }
+        // A retried start or submit must not record a second response. A known
+        // respondent is completed only once, so it needs no key.
+        if (in_array($action, ['start', 'submit'], true) && !isset($body['respondent_id'])) {
+            $body['idempotency_key'] ??= bin2hex(random_bytes(16));
+        }
         return $body;
     }
 }

@@ -19,7 +19,7 @@ Full guide: [billdog.io/docs/server-sdk](https://billdog.io/docs/server-sdk).
 ## Install
 
 ```bash
-composer require billdog/billdogeng:1.2.1-beta.1
+composer require billdog/billdogeng:1.2.1-beta.2
 ```
 
 ## Quickstart
@@ -130,8 +130,9 @@ in the dashboard.
   also from a `bd_secret_test_` client. Try it on yourself first: in Messaging →
   Subscribers, click the send icon on your row and copy the value under
   **Subscriber IDs**.
-- **Turn retries off.** By default the SDK gives up after 10 seconds and repeats the
-  call up to three times, and each repeat is a new send. Use a separate client with
+- **Turn retries off.** By default, 1.2.1-beta.1 and earlier give up after 10 seconds
+  and repeat the call up to three times. The message still goes out once, but you get
+  an error while it may still be going out. Use a separate client with
   `'maxRetries' => 0` and a long timeout.
 - **After a timeout, a network error or a 5xx, do not send it again.** Some people
   may already have the message. Check Messaging → Messages first.
@@ -173,6 +174,25 @@ try {
 }
 ```
 
+## Verifying webhooks
+
+Check each delivery before you act on it.
+Pass the raw request body exactly as it arrived (parsing and re-encoding it changes
+the bytes), the request headers and the endpoint's signing secret (`whsec_…`). It
+returns false for a wrong signature and for a delivery more than 5 minutes from now,
+so a captured request can't be replayed later. While a secret is being rotated, each
+delivery is signed with both secrets and either one passes.
+
+```php
+use BillDogEng\Webhooks;
+
+$body = file_get_contents('php://input');
+if (!Webhooks::verify($body, getallheaders(), getenv('BILLDOG_WEBHOOK_SECRET'))) {
+    http_response_code(400);
+    exit;
+}
+```
+
 ## Configuration
 
 ```php
@@ -184,17 +204,20 @@ new BillDogEng('bd_secret_test_xxx', [
     'gzip'            => true,     // gzip large request bodies
     'localEvaluation' => false,    // enable local (server-side) flag evaluation
     'requestTimeout'  => 10000,    // ms
-    'maxRetries'      => 3,        // retries for 408 / 429 / 5xx / network errors, with exponential backoff
-    'enableLogging'   => false,    // command line only: under PHP-FPM or Apache it is a fatal error
+    'maxRetries'      => 3,        // retries for 408 / 429 / 5xx / network errors (see below)
+    'enableLogging'   => false,    // 1.2.1-beta.1 and earlier: under PHP-FPM or Apache it is a fatal error
 ]);
 ```
+
+`maxRetries`: a retry waits the server's `Retry-After`
+(60 s at most; a longer one ends the retries).
 
 Auth: every request sends `X-BillDog-API-Key: <apiKey>` (`bd_secret_test_…` sandbox / `bd_secret_live_…` production),
 except **messaging dispatch** (Bearer JWT).
 
 > **Sending inside your request:** PHP has no background thread. `capture()` and
 > `identify()` send the queue themselves once 20 events are waiting or 10 seconds have
-> passed, so they can wait and throw `BillDogEngException`. With the default timeout
+> passed. On 1.2.1-beta.1 and earlier they can wait and throw `BillDogEngException`. With the default timeout
 > and retries that wait is up to about 47 seconds while BillDog can't be reached. In a
 > web request keep the short `requestTimeout`, `'maxRetries' => 0` and the `try`/`catch`
 > from the quickstart. In a long-running worker, call `flush()` periodically and
@@ -261,7 +284,7 @@ endpoint over HTTP with your secret key
 ([example](https://billdog.io/docs/server-sdk), section 8). It tells you whether the session is live
 *right now* and returns the user's full entitlement list.
 
-- BillDog accepts 3 calls in 10 seconds for each token, then answers 429. Keep each
+- BillDog accepts 600 calls a minute for each token, then answers 429. Keep each
   answer for 10 seconds, keyed by the token, and let parallel requests share one call.
 - A 429, a 5xx or no connection means "could not check": answer 503, not 401.
 - Require `claims.sts` to be `"active"` as well as `active: true`: a user who must

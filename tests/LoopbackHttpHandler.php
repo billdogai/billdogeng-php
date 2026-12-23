@@ -84,6 +84,14 @@ final class LoopbackHttpHandler implements HttpHandler
             $status = (int) $m[1];
         }
 
-        return new HttpResponse($status, $body);
+        $headers = [];
+        foreach (array_slice(explode("\r\n", $head), 1) as $line) {
+            $parts = explode(':', $line, 2);
+            if (count($parts) === 2) {
+                $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
+            }
+        }
+
+        return new HttpResponse($status, $body, $headers);
     }
 }

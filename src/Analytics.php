@@ -13,11 +13,13 @@ namespace BillDogEng;
  *   - more than `flushInterval` has elapsed since the last flush (checked
  *     opportunistically on enqueue — PHP has no background thread, so this is
  *     the idiomatic equivalent of the Node SDK's interval timer), or
- *   - `flush()` / `shutdown()` is called.
+ *   - `flush()` / `shutdown()` is called, or
+ *   - the script or web request ends, or the client is dropped.
  *
- * A failed flush re-queues its batch (front of the queue) so events are never
- * lost on a single transient failure; the {@see Transport} also retries with
- * backoff before a flush is considered failed.
+ * `flush()` and `shutdown()` retry with backoff and throw when they fail. The
+ * other sends run inside the host app's own code, so they try once for at most
+ * {@see AUTO_SEND_MAX_SECONDS} and never throw ({@see autoFlush}). A failed send
+ * re-queues its batch at the front of the queue.
  *
  * A `quota_limited` 200 is NOT such a failure and is handled separately: ingest
  * reports an exhausted allowance with HTTP 200 + a top-level `quota_limited`
@@ -39,6 +41,18 @@ final class Analytics
      * costs 4 refused requests an hour instead of one per flush interval.
      */
     private const QUOTA_SUSPENSION_COOLDOWN_SECONDS = 900.0;
+
+    /** The longest a send the host app did not ask for may hold it up. */
+    private const AUTO_SEND_MAX_SECONDS = 3.0;
+
+    /** @var \WeakMap<self,true>|null Every live client, for the send at script end. */
+    private static ?\WeakMap $live = null;
+
+    /** The process that queued the events: a forked child must not send its parent's. */
+    private int $pid;
+
+    /** The last send failed, so automatic sends wait for `flushInterval`. */
+    private bool $sendFailed = false;
 
     /** @var array<int,array<string,mixed>> */
     private array $queue = [];
@@ -75,6 +89,27 @@ final class Analytics
             };
         }
         $this->lastFlushAt = microtime(true);
+        $this->pid = (int) getmypid();
+
+        if (self::$live === null) {
+            self::$live = new \WeakMap();
+            // Registered from inside a shutdown function, so it runs after the host's
+            // own ones: they may still capture, or call shutdown() themselves.
+            register_shutdown_function(static function (): void {
+                register_shutdown_function(static function (): void {
+                    foreach (self::$live as $analytics => $_) {
+                        $analytics->autoFlush();
+                    }
+                });
+            });
+        }
+        self::$live[$this] = true;
+    }
+
+    /** A client dropped by a long-running worker sends what it still holds. */
+    public function __destruct()
+    {
+        $this->autoFlush();
     }
 
     /**
@@ -91,7 +126,7 @@ final class Analytics
     private function log(string $message): void
     {
         if ($this->options->enableLogging) {
-            fwrite(STDERR, '[BilldogEng:analytics] ' . $message . "\n");
+            error_log('[BilldogEng:analytics] ' . $message);
         }
     }
 
@@ -100,10 +135,6 @@ final class Analytics
      * the pipeline going dark while every call still returns normally. Gating this on
      * `enableLogging` (default `false`) would make a silently discarded event stream the
      * default experience.
-     *
-     * Routed through `error_log()` rather than `fwrite(STDERR, …)` because this one is
-     * not opt-in: `STDERR` exists only under the CLI SAPI, so writing to it from php-fpm
-     * would raise an Error out of the flush path — the opposite of the contract.
      */
     private function warn(string $message): void
     {
@@ -313,8 +344,9 @@ final class Analytics
      * body `{api_key, distinct_id, operations}` (no `project_id`; the backend derives the project from the
      * API key) and the `X-BillDog-API-Key` header, gzip disabled. An empty operation set makes NO request.
      *
-     * Best-effort: the {@see Transport} retries transient failures; a final failure is swallowed (logged
-     * only) so this never blocks the caller with an exception — matching the SDK's telemetry contract.
+     * Best-effort: a final failure is swallowed (logged only), never thrown. On the command line the
+     * {@see Transport} retries transient failures first; a web request can't wait for that, so there it
+     * is one try of at most {@see AUTO_SEND_MAX_SECONDS}.
      *
      * @param array{set?:array<string,mixed>,setOnce?:array<string,mixed>,add?:array<string,int|float>,append?:array<string,mixed>,unset?:array<int,string>} $ops
      */
@@ -344,17 +376,21 @@ final class Analytics
             return;
         }
 
+        $path = '/user-properties';
+        $body = [
+            'api_key' => $this->apiKey,
+            'distinct_id' => $distinctId,
+            'operations' => $operations,
+        ];
+        $headers = ['X-BillDog-API-Key' => $this->apiKey];
+
         try {
-            $this->transport->request(
-                '/user-properties',
-                [
-                    'api_key' => $this->apiKey,
-                    'distinct_id' => $distinctId,
-                    'operations' => $operations,
-                ],
-                ['X-BillDog-API-Key' => $this->apiKey],
-                false, // gzip disabled for this small payload
-            );
+            // gzip disabled for this small payload
+            if (PHP_SAPI === 'cli') {
+                $this->transport->request($path, $body, $headers, false);
+            } else {
+                $this->transport->requestOnce($path, $body, $headers, false, self::AUTO_SEND_MAX_SECONDS);
+            }
         } catch (BillDogEngException $e) {
             // Best-effort: never surface a property-persist failure to the caller.
             $this->log('setPersonProperties failed (swallowed): ' . $e->getMessage());
@@ -403,6 +439,7 @@ final class Analytics
     /** Current number of queued (not-yet-flushed) events. */
     public function queueLength(): int
     {
+        $this->dropInheritedEvents();
         return count($this->queue);
     }
 
@@ -498,6 +535,7 @@ final class Analytics
         if (isset($wireEvent['properties']) && is_array($wireEvent['properties'])) {
             $wireEvent['properties'] = (object) $wireEvent['properties'];
         }
+        $this->dropInheritedEvents();
         $this->queue[] = $wireEvent;
 
         $count = count($this->queue);
@@ -507,15 +545,49 @@ final class Analytics
             $this->log("max queue size exceeded, dropped {$dropped} oldest event(s)");
         }
 
-        $elapsedMs = (microtime(true) - $this->lastFlushAt) * 1000;
-        if (count($this->queue) >= $this->options->flushAt || $elapsedMs >= $this->options->flushInterval) {
-            $this->doFlush();
+        if (count($this->queue) >= $this->options->flushAt || $this->flushIntervalPassed()) {
+            $this->autoFlush();
         }
     }
 
-    private function doFlush(): void
+    private function flushIntervalPassed(): bool
+    {
+        return (microtime(true) - $this->lastFlushAt) * 1000 >= $this->options->flushInterval;
+    }
+
+    /** After a fork the queue is a copy: the parent still holds, and sends, those events. */
+    private function dropInheritedEvents(): void
+    {
+        $pid = (int) getmypid();
+        if ($pid !== $this->pid) {
+            $this->pid = $pid;
+            $this->queue = [];
+        }
+    }
+
+    /**
+     * A send the host app did not ask for: one short try that never throws. After a failure
+     * the next one waits for `flushInterval`, so an outage costs one wait, not one per event.
+     */
+    private function autoFlush(): void
+    {
+        if ($this->sendFailed && !$this->flushIntervalPassed()) {
+            return;
+        }
+        $alreadyFailing = $this->sendFailed;
+        try {
+            $this->doFlush(once: true);
+        } catch (\Throwable $e) {
+            if (!$alreadyFailing) {
+                $this->warn('events not sent, will try again: ' . $e->getMessage());
+            }
+        }
+    }
+
+    private function doFlush(bool $once = false): void
     {
         $this->lastFlushAt = microtime(true);
+        $this->dropInheritedEvents();
         // Dark until the cooldown expires. Nothing has queued in the meantime (enqueue
         // no-ops), and another batch would only be discarded server side.
         if ($this->isQuotaSuspended()) {
@@ -533,6 +605,12 @@ final class Analytics
             'api_key' => $this->apiKey,
             'events' => $batch,
         ];
+        if (json_encode($body) === false) {
+            // A value JSON can't hold (broken UTF-8, NAN) would keep the whole queue from
+            // ever being sent: replace that value and send the rest as it is.
+            $clean = json_encode($body, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+            $body = json_decode((string) $clean);
+        }
 
         // GeoIP control (PostHog `disableGeoip` parity): a server SDK's request IP is the customer's
         // backend, so tell ingest how precisely to resolve it — or not to (`'none'`). Only sent when
@@ -543,10 +621,15 @@ final class Analytics
         }
 
         try {
-            $response = $this->transport->request('/ingest-events', $body, $headers);
-        } catch (BillDogEngException $e) {
+            $response = $once
+                ? $this->transport->requestOnce('/ingest-events', $body, $headers, true, self::AUTO_SEND_MAX_SECONDS)
+                : $this->transport->request('/ingest-events', $body, $headers);
+            $this->sendFailed = false;
+        } catch (\Throwable $e) {
             // Re-queue the batch at the front so it is retried on the next flush;
             // never lose events on a single failure.
+            $this->sendFailed = true;
+            $this->lastFlushAt = microtime(true);
             $this->queue = array_merge($batch, $this->queue);
             $this->log('flush failed, re-queued ' . count($batch) . ' event(s): ' . $e->getMessage());
             throw $e;

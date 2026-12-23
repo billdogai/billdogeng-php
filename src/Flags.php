@@ -63,7 +63,7 @@ final class Flags
     private function log(string $message): void
     {
         if ($this->enableLogging) {
-            fwrite(STDERR, '[BilldogEng:flags] ' . $message . "\n");
+            error_log('[BilldogEng:flags] ' . $message);
         }
     }
 
@@ -120,7 +120,7 @@ final class Flags
         if ($opts['onlyEvaluateLocally'] ?? false) {
             return null;
         }
-        $map = $this->fetchRemote($distinctId, $opts['personProperties'] ?? [], $opts['groups'] ?? []);
+        $map = $this->fetchRemote($distinctId, $opts);
         if (!array_key_exists($key, $map)) {
             return null;
         }
@@ -209,7 +209,7 @@ final class Flags
             if ($onlyLocal) {
                 return [];
             }
-            return $this->fetchRemote($distinctId, $opts['personProperties'] ?? [], $opts['groups'] ?? []);
+            return $this->fetchRemote($distinctId, $opts);
         }
 
         $this->ensureDefinitions();
@@ -235,7 +235,7 @@ final class Flags
 
         // onlyEvaluateLocally: skip the server round-trip; flags that needed it resolve to false.
         $remote = count($needServer) > 0 && !$onlyLocal
-            ? $this->fetchRemote($distinctId, $opts['personProperties'] ?? [], $opts['groups'] ?? [])
+            ? $this->fetchRemote($distinctId, $opts)
             : [];
 
         $out = [];
@@ -477,7 +477,7 @@ final class Flags
      */
     private function remoteVerdict(string $key, string $distinctId, array $opts): bool|string
     {
-        $map = $this->fetchRemote($distinctId, $opts['personProperties'] ?? [], $opts['groups'] ?? []);
+        $map = $this->fetchRemote($distinctId, $opts);
         return $map[$key] ?? false;
     }
 
@@ -514,24 +514,35 @@ final class Flags
     }
 
     /**
-     * @param array<string,mixed> $attributes
-     * @param array<string,string> $groups
+     * @param array<string,mixed> $opts
      * @return array<string,bool|string>
      */
-    private function fetchRemote(string $distinctId, array $attributes, array $groups = []): array
+    private function fetchRemote(string $distinctId, array $opts): array
     {
+        // The server refuses a value that is not a string, and reads an empty one as given.
+        $context = array_filter(
+            array_intersect_key(
+                self::toAudienceContext($opts),
+                ['country' => 1, 'platform' => 1, 'app_version' => 1, 'sdk_version' => 1]
+            ),
+            static fn (mixed $v): bool => is_string($v) && $v !== ''
+        );
         $data = $this->transport->request(
             '/experiment-config',
             [
                 'api_key' => $this->apiKey,
                 'user_id' => $distinctId,
-                'attributes' => (object) $attributes,
+                'attributes' => (object) ($opts['personProperties'] ?? []),
                 // GROUP TARGETING: this param existed on the flag API and was silently DROPPED (the server had nowhere to put it). It now feeds the audience engine's group / group_property conditions.
-                'groups' => (object) $groups,
-            ],
+                'groups' => (object) ($opts['groups'] ?? []),
+            ] + $context,
             $this->authHeader(),
             gzip: false
         );
-        return (is_array($data) ? ($data['feature_flags'] ?? []) : []) ?: [];
+        if (!is_array($data)) {
+            return [];
+        }
+        // `feature_flags` says on or off; `feature_flag_values` also names the variant.
+        return array_replace($data['feature_flags'] ?? [], $data['feature_flag_values'] ?? []);
     }
 }

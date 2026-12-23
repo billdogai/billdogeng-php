@@ -12,7 +12,7 @@ namespace BillDogEng;
  *
  * @example
  * ```php
- * $bd = new BillDogEng('bd_test_xxx', ['localEvaluation' => true]);
+ * $bd = new BillDogEng('bd_secret_test_xxx', ['localEvaluation' => true]);
  * $bd->capture('user-123', 'order_completed', ['revenue' => 49.99]);
  * $on = $bd->isFeatureEnabled('new_checkout', 'user-123');
  * $bd->shutdown();

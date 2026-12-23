@@ -102,9 +102,14 @@ final class StubServer
         $status = $result['status'] ?? 200;
         $body = $result['body'] ?? '';
 
+        $extra = '';
+        foreach ($result['headers'] ?? [] as $name => $value) {
+            $extra .= "{$name}: {$value}\r\n";
+        }
         $reason = $status >= 400 ? 'Error' : 'OK';
         $response = "HTTP/1.1 {$status} {$reason}\r\n"
             . "Content-Type: application/json\r\n"
+            . $extra
             . 'Content-Length: ' . strlen($body) . "\r\n"
             . "Connection: close\r\n"
             . "\r\n"

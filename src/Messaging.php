@@ -20,7 +20,8 @@ final class Messaging
 
     /**
      * Dispatch a message. Returns `{ sent, failed }` (or `{ success:false, ... }`
-     * when no recipients match).
+     * when no recipients match). Never repeated after a timeout, a network error
+     * or a 5xx: some people may already have the message.
      *
      * @param array<string,mixed> $params {
      *   projectId: string, channel: string, content: array, accessToken: string,
@@ -49,7 +50,8 @@ final class Messaging
             '/messaging-dispatch',
             $body,
             ['Authorization' => 'Bearer ' . $params['accessToken']],
-            gzip: false
+            gzip: false,
+            sendOnce: true
         );
     }
 }

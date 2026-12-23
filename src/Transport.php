@@ -8,12 +8,36 @@ namespace BillDogEng;
  * Thin HTTP client around an {@see HttpHandler} with:
  *  - per-request timeout
  *  - optional gzip request bodies (when large enough to benefit)
- *  - exponential backoff retry (1s, 2s, 4s …) for 5xx / 429 / network errors
+ *  - retry for 5xx / 429 / network errors, waiting the server's Retry-After
+ *    when it sent one, else 1s, 2s, 4s …
  *  - unwrapping of the `{ success, data, meta }` envelope (required on 2xx)
  */
 final class Transport
 {
     private const GZIP_THRESHOLD_BYTES = 1024;
+
+    /** Retry timing, shared by every BillDog server SDK (native-sdks/_test-fixtures/server/retry_after.json). */
+    public const RETRY_AFTER_MAX_SECONDS = 60;
+    public const BACKOFF_BASE_MS = 1000;
+
+    /**
+     * Milliseconds to wait before retry number `$attempt` (from 1), or null to stop now. A
+     * Retry-After of whole seconds up to RETRY_AFTER_MAX_SECONDS is the wait; a longer one means
+     * the limit will not clear soon, so the error is thrown instead of waiting; anything else
+     * falls back to exponential backoff.
+     */
+    public static function retryDelayMs(int $attempt, ?string $retryAfter): ?int
+    {
+        $raw = trim($retryAfter ?? '');
+        if ($raw !== '' && ctype_digit($raw)) {
+            if (strlen($raw) > 9) {
+                return null;
+            }
+            $seconds = (int) $raw;
+            return $seconds <= self::RETRY_AFTER_MAX_SECONDS ? $seconds * 1000 : null;
+        }
+        return self::BACKOFF_BASE_MS * (2 ** ($attempt - 1));
+    }
 
     public function __construct(
         private readonly string $host,
@@ -35,7 +59,7 @@ final class Transport
     private function log(string $message): void
     {
         if ($this->enableLogging) {
-            fwrite(STDERR, '[BilldogEng] ' . $message . "\n");
+            error_log('[BilldogEng] ' . $message);
         }
     }
 
@@ -49,29 +73,43 @@ final class Transport
      * Returns the parsed JSON body, unwrapped from the standard envelope.
      *
      * @param array<string,string> $headers
+     * @param bool $sendOnce for a call that acts each time it arrives (a message send). After a
+     *   timeout, a network error or a 5xx the server may already have acted, so only a 429, which
+     *   is refused before any work, is retried.
      * @throws BillDogEngException after the final retry fails.
      */
-    public function request(string $path, mixed $body, array $headers = [], bool $gzip = true): mixed
+    public function request(
+        string $path,
+        mixed $body,
+        array $headers = [],
+        bool $gzip = true,
+        bool $sendOnce = false
+    ): mixed
     {
         $url = $this->host . $path;
         $maxAttempts = $this->maxRetries + 1;
         $lastError = null;
 
         for ($attempt = 0; $attempt < $maxAttempts; $attempt++) {
-            if ($attempt > 0) {
-                $backoff = 1.0 * (2 ** ($attempt - 1)); // 1s, 2s, 4s …
-                $this->log("retry {$attempt}/{$this->maxRetries} after {$backoff}s → {$path}");
-                ($this->sleeper)($backoff);
-            }
-
+            $retryAfter = null;
             try {
-                return $this->attempt($url, $body, $headers, $gzip);
+                return $this->attempt($url, $body, $headers, $gzip, null, $retryAfter);
             } catch (BillDogEngException $e) {
                 $lastError = $e;
-                if (!self::isRetryable($e->status) || $attempt === $maxAttempts - 1) {
+                $retryable = $sendOnce ? $e->status === 429 : self::isRetryable($e->status);
+                if (!$retryable || $attempt === $maxAttempts - 1) {
                     throw $e;
                 }
-                $this->log("request failed (status {$e->status}), will retry: {$e->getMessage()}");
+                // Retry-After when the server sent one (every 429 does), else 1s, 2s, 4s …
+                $delay = self::retryDelayMs($attempt + 1, $retryAfter);
+                if ($delay === null) {
+                    $this->log("request failed (status {$e->status}); Retry-After is beyond "
+                        . self::RETRY_AFTER_MAX_SECONDS . 's, not retrying');
+                    throw $e;
+                }
+                $this->log("request failed (status {$e->status}), retry " . ($attempt + 1)
+                    . "/{$this->maxRetries} after {$delay}ms → {$path}: {$e->getMessage()}");
+                ($this->sleeper)($delay / 1000);
             }
         }
 
@@ -79,9 +117,22 @@ final class Transport
     }
 
     /**
+     * One try, for a caller that must not wait: no retry, and `$maxSeconds` at most.
+     *
+     * @param array<string,string> $headers
+     * @throws BillDogEngException when it fails.
+     */
+    public function requestOnce(string $path, mixed $body, array $headers, bool $gzip, float $maxSeconds): mixed
+    {
+        // A configured 0 means no limit to cURL.
+        $timeout = $this->requestTimeoutSeconds > 0 ? min($this->requestTimeoutSeconds, $maxSeconds) : $maxSeconds;
+        return $this->attempt($this->host . $path, $body, $headers, $gzip, $timeout);
+    }
+
+    /**
      * @param array<string,string> $headers
      */
-    private function attempt(string $url, mixed $body, array $headers, bool $gzip): mixed
+    private function attempt(string $url, mixed $body, array $headers, bool $gzip, ?float $timeout = null, ?string &$retryAfter = null): mixed
     {
         $requestHeaders = array_merge([
             'Content-Type' => 'application/json',
@@ -105,7 +156,7 @@ final class Transport
             }
         }
 
-        $res = $this->handler->send($method, $url, $requestHeaders, $payload, $this->requestTimeoutSeconds);
+        $res = $this->handler->send($method, $url, $requestHeaders, $payload, $timeout ?? $this->requestTimeoutSeconds);
 
         $parsed = null;
         if ($res->body !== '') {
@@ -122,6 +173,7 @@ final class Transport
         }
 
         if ($res->status < 200 || $res->status >= 300) {
+            $retryAfter = $res->headers['retry-after'] ?? null;
             $code = null;
             $message = "HTTP {$res->status}";
             if (is_array($parsed) && isset($parsed['error']) && is_array($parsed['error'])) {

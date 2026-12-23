@@ -23,8 +23,16 @@ final class CurlHttpHandler implements HttpHandler
             $headerLines[] = $name . ': ' . $value;
         }
 
+        $responseHeaders = [];
         $opts = [
             CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$responseHeaders): int {
+                $parts = explode(':', $line, 2);
+                if (count($parts) === 2) {
+                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                }
+                return strlen($line);
+            },
             CURLOPT_HTTPHEADER => $headerLines,
             CURLOPT_TIMEOUT_MS => (int) round($timeoutSeconds * 1000),
             CURLOPT_CONNECTTIMEOUT_MS => (int) round($timeoutSeconds * 1000),
@@ -48,6 +56,6 @@ final class CurlHttpHandler implements HttpHandler
             return new HttpResponse(0, curl_strerror($errno) ?? 'network error');
         }
 
-        return new HttpResponse($status, (string) $response);
+        return new HttpResponse($status, (string) $response, $responseHeaders);
     }
 }
